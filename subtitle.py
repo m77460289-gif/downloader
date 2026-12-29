@@ -20,9 +20,66 @@ from pathlib import Path
 os.environ.setdefault("ARGOS_CHUNK_TYPE", "MINISBD")
 
 BASE = Path(__file__).resolve().parent
+# Argos packages live under the workspace home; systemd would
+# otherwise look in /root and find no translator.
+os.environ["HOME"] = str(BASE.parents[4])
 _MEDIUM = BASE / "models" / "faster-whisper-medium"
 MODEL_DIR = _MEDIUM if (_MEDIUM / "model.bin").is_file() else (
     BASE / "models" / "faster-whisper-small")
+
+
+
+# Argos translates idioms literally ("No way!" -> "نه راه!"), so common
+# English idioms are rewritten to plain English before translation.
+IDIOMS = [
+    (r"\bno way\b", "I can't believe it"),
+    (r"\boh my god\b", "oh God"),
+    (r"\bcome on\b", "hurry up"),
+    (r"\bshut up\b", "be quiet"),
+    (r"\bwhat the hell\b", "what is this"),
+    (r"\bwhat the fuck\b", "what is this"),
+    (r"\bdamn it\b", "oh no"),
+    (r"\bhold on\b", "wait"),
+    (r"\bhang on\b", "wait"),
+    (r"\bnever mind\b", "forget it"),
+    (r"\bby the way\b", "also"),
+    (r"\bof course\b", "certainly"),
+    (r"\bfor sure\b", "certainly"),
+    (r"\bright now\b", "immediately"),
+    (r"\blook out\b", "be careful"),
+    (r"\bwatch out\b", "be careful"),
+    (r"\bget out of here\b", "leave here"),
+    (r"\bgo ahead\b", "continue"),
+    (r"\bhurry up\b", "be quick"),
+    (r"\bcalm down\b", "be calm"),
+    (r"\bshut the hell up\b", "be quiet"),
+    (r"\bi got it\b", "I understand"),
+    (r"\bgot it\b", "understood"),
+    (r"\bthat's it\b", "that is enough"),
+    (r"\blet's go\b", "let us go"),
+    (r"\bthank god\b", "thanks to God"),
+    (r"\bfor god's sake\b", "please"),
+    (r"\bwhat's wrong\b", "what happened"),
+    (r"\bwhat's up\b", "how are you"),
+    (r"\bso what\b", "it does not matter"),
+    (r"\bwho cares\b", "it does not matter"),
+    (r"\bno problem\b", "it is fine"),
+    (r"\bmy bad\b", "my mistake"),
+    (r"\bwell done\b", "good job"),
+    (r"\bgood luck\b", "I wish you success"),
+    (r"\bshut your mouth\b", "be quiet"),
+    (r"\bget lost\b", "go away"),
+    (r"\bleave me alone\b", "do not bother me"),
+    (r"\bi'm sorry\b", "I apologize"),
+    (r"\bexcuse me\b", "pardon me"),
+]
+
+
+def fix_idioms(text: str) -> str:
+    import re
+    for pattern, plain in IDIOMS:
+        text = re.sub(pattern, plain, text, flags=re.IGNORECASE)
+    return text
 
 
 def srt_time(seconds: float) -> str:
@@ -31,6 +88,49 @@ def srt_time(seconds: float) -> str:
     m, ms = divmod(ms, 60_000)
     s, ms = divmod(ms, 1000)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+
+NLLB_DIR = BASE / "models" / "nllb-600m"
+# Whisper language code -> NLLB language code, for direct translation
+# into Persian without the lossy English middle step.
+NLLB_LANGS = {
+    "en": "eng_Latn", "ar": "arb_Arab", "tr": "tur_Latn",
+    "de": "deu_Latn", "fr": "fra_Latn", "es": "spa_Latn",
+    "ru": "rus_Cyrl", "ja": "jpn_Jpan", "ko": "kor_Hang",
+    "zh": "zho_Hans", "ur": "urd_Arab", "hi": "hin_Deva",
+    "it": "ita_Latn", "pt": "por_Latn", "nl": "nld_Latn",
+    "pl": "pol_Latn", "uk": "ukr_Cyrl", "az": "azj_Latn",
+    "ps": "pbt_Arab", "ku": "ckb_Arab", "sv": "swe_Latn",
+    "da": "dan_Latn", "no": "nob_Latn", "fi": "fin_Latn",
+    "el": "ell_Grek", "he": "heb_Hebr", "th": "tha_Thai",
+    "vi": "vie_Latn", "id": "ind_Latn", "ms": "zsm_Latn",
+}
+
+
+def translate_to_fa(texts: list[str], lang: str) -> list[str]:
+    """NLLB-200 (600M) first, Argos as fallback, original text last."""
+    src = NLLB_LANGS.get(lang)
+    if src and (NLLB_DIR / "model.bin").is_file():
+        try:
+            import ctranslate2
+            import sentencepiece as spm
+            sp = spm.SentencePieceProcessor(
+                model_file=str(NLLB_DIR / "sentencepiece.bpe.model"))
+            translator = ctranslate2.Translator(
+                str(NLLB_DIR), device="cpu", compute_type="int8")
+            batch = [[src] + sp.encode(fix_idioms(t), out_type=str)
+                     + ["</s>"] if t else [src, "</s>"] for t in texts]
+            results = translator.translate_batch(
+                batch, target_prefix=[["pes_Arab"]] * len(batch),
+                beam_size=4)
+            return [sp.decode(r.hypotheses[0][1:]) if t else t
+                    for r, t in zip(results, texts)]
+        except Exception as exc:
+            print(f"NLLB failed, falling back to Argos: {exc}", flush=True)
+    from argostranslate import translate
+    return [translate.translate(fix_idioms(t), "en", "fa") if t else t
+            for t in texts]
 
 
 def main() -> int:
@@ -61,29 +161,36 @@ def main() -> int:
 
     texts = [seg.text.strip() for seg in segments]
     if lang != "fa":
-        # Whisper can translate any language to English; Argos then
-        # translates English to Persian offline. For English audio the
-        # first step is skipped.
-        if lang != "en":
-            en_segments, _ = model.transcribe(
-                samples, task="translate", vad_filter=True)
-            en_texts = [seg.text.strip() for seg in en_segments]
-            if len(en_texts) == len(texts):
-                texts = en_texts
-        from argostranslate import translate
-        texts = [translate.translate(t, "en", "fa") if t else t
-                 for t in texts]
+        # Direct NLLB translation from the detected language when
+        # possible; otherwise Whisper translates to English first and
+        # that goes to Persian. Translation failure never loses the
+        # video: original text is burned instead.
+        try:
+            if lang in NLLB_LANGS:
+                texts = translate_to_fa(texts, lang)
+            else:
+                en_segments, _ = model.transcribe(
+                    samples, task="translate", vad_filter=True)
+                en_texts = [seg.text.strip() for seg in en_segments]
+                if len(en_texts) == len(texts):
+                    texts = en_texts
+                texts = translate_to_fa(texts, "en")
+        except Exception as exc:
+            print(f"translation failed, keeping original text: {exc}",
+                  flush=True)
 
     lines = []
     for i, (seg, text) in enumerate(zip(segments, texts), 1):
         lines.append(f"{i}\n{srt_time(seg.start)} --> {srt_time(seg.end)}\n"
                      f"{text}\n")
     out_srt.write_text("\n".join(lines), encoding="utf-8")
+    for seg, text in zip(segments, texts):
+        print(f"[{seg.start:.1f}-{seg.end:.1f}] {text}", flush=True)
     audio.unlink(missing_ok=True)
 
-    style = ("FontName=Noto Sans Arabic,FontSize=20,Bold=1,"
+    style = ("FontName=Noto Sans Arabic,FontSize=13,Bold=1,"
              "PrimaryColour=&HFFFFFF,OutlineColour=&H80000000,"
-             "BorderStyle=3,Outline=2,Shadow=0,MarginV=28,Alignment=2")
+             "BorderStyle=3,Outline=2,Shadow=0,MarginV=18,Alignment=2")
     srt_arg = str(out_srt).replace("\\", "/").replace(":", "\\:")
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error", "-i", str(src),

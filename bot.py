@@ -287,7 +287,24 @@ def needs_cookies(exc: Exception) -> bool:
 
 
 def error_text(exc: Exception) -> str:
-    return str(exc)
+    text = str(exc)
+    low = text.lower()
+    hints = [
+        ("429", "سایت موقتاً محدودیت گذاشته (429)؛ چند دقیقه دیگه دوباره "
+                "امتحان کن."),
+        ("private video", "این ویدیو خصوصیه و بدون لاگین نمی‌شه."),
+        ("video unavailable", "این ویدیو در دسترس نیست؛ شاید حذف شده یا "
+                              "برای منطقه‌ات بسته‌ست."),
+        ("age", "این ویدیو محدودیت سنی داره و کوکی لاگین می‌خواد."),
+        ("copyright", "این ویدیو به خاطر کپی‌رایت بسته شده."),
+        ("timed out", "اتصال به سایت قطع شد؛ دوباره امتحان کن."),
+        ("unsupported url", "این لینک رو نمی‌شناسم؛ لینک مستقیم ویدیو رو "
+                            "بفرست."),
+    ]
+    for needle, hint in hints:
+        if needle in low:
+            return hint
+    return text[:300]
 
 
 COOKIE_WAIT_TEXT = (
@@ -360,8 +377,10 @@ def format_for(quality: str) -> str:
         return "ba/b"
     if quality in ("gif", "sticker"):
         quality = "480"
-    elif quality in ("compress", "subs", "fasub"):
+    elif quality in ("compress", "subs"):
         quality = "720"
+    elif quality.startswith("fasub"):
+        quality = quality[5:] or "720"
     if quality == "best":
         return "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
     height = int(quality)
@@ -526,9 +545,9 @@ def _download_once(url: str, quality: str, workdir: Path, progress_cb=None,
         cmd += ["-x", "--audio-format", "mp3", "--audio-quality", f"{kbps}K",
                 "--embed-thumbnail", "--add-metadata"]
     elif quality == "subs":
-        cmd += ["--merge-output-format", "mp4", "--write-subs",
-                "--write-auto-subs", "--sub-langs", "fa.*,en.*",
-                "--convert-subs", "srt"]
+        # Subtitles are fetched separately, best-effort: a subtitle
+        # failure (e.g. YouTube 429) must not kill the video download.
+        cmd += ["--merge-output-format", "mp4"]
     else:
         cmd += ["--merge-output-format", "mp4"]
     if trim:
@@ -685,6 +704,21 @@ def record_history(title: str, url: str, quality: str) -> None:
     update_state(history=hist[-20:])
 
 
+def fetch_site_subs(url: str, workdir: Path) -> list[Path]:
+    """Best-effort site subtitles; failure returns [] instead of raising."""
+    cmd = [str(YTDLP), "--no-playlist", "--no-warnings", "--skip-download",
+           "--write-subs", "--write-auto-subs", "--sub-langs", "fa.*,en.*",
+           "--convert-subs", "srt", "--sleep-subtitles", "2",
+           "--socket-timeout", "30",
+           "-o", str(workdir / "media.%(ext)s"),
+           *ytdlp_args(), *cookie_args(), url]
+    try:
+        run(cmd, timeout=300)
+    except Exception:
+        pass
+    return sorted(workdir.glob("*.srt"))
+
+
 def process_job(chat_id: int, status_id: int, url: str, quality: str,
                 trim: str | None = None) -> None:
     job_id = uuid.uuid4().hex[:10]
@@ -765,7 +799,7 @@ def process_job(chat_id: int, status_id: int, url: str, quality: str,
                                "sticker", out)
             else:
                 media = ensure_mp4(media, workdir)
-                if quality == "fasub":
+                if quality.startswith("fasub"):
                     edit_message(chat_id, status_id,
                                  "🎙 دارم صدا رو به متن تبدیل و زیرنویس "
                                  "فارسی رو روی ویدیو می‌چسبونم؛ یه کم طول "
@@ -837,17 +871,27 @@ def process_job(chat_id: int, status_id: int, url: str, quality: str,
                             f"{title}\nبخش {i + 1} از {n_parts}",
                             part_len, w, h)
                         part.unlink(missing_ok=True)
-            if quality == "fasub" and (workdir / "fa.srt").is_file():
+            if quality.startswith("fasub") and (workdir / "fa.srt").is_file():
                 api_upload("sendDocument",
                            {"chat_id": chat_id,
                             "caption": "زیرنویس فارسی (فایل جدا)"},
                            "document", workdir / "fa.srt")
             if quality == "subs":
-                for sub in sorted(workdir.glob("*.srt")):
+                edit_message(chat_id, status_id,
+                             "💬 ویدیو اومد؛ دارم زیرنویس سایت رو می‌گیرم…")
+                subs = fetch_site_subs(url, workdir)
+                for sub in subs:
                     api_upload("sendDocument",
                                {"chat_id": chat_id,
                                 "caption": f"زیرنویس: {sub.name}"[:1024]},
                                "document", sub)
+                if not subs:
+                    send_message(
+                        chat_id,
+                        "⚠️ زیرنویس آماده سایت الان در دسترس نبود "
+                        "(سایت محدودیت گذاشته)؛ ویدیو رو فرستادم. "
+                        "اگه زیرنویس فارسی می‌خوای، دکمه «زیرنویس فارسی "
+                        "چسبیده» رو بزن تا خودم بسازمش.")
             record_history(title, url, quality)
             edit_message(chat_id, status_id,
                          "✅ تموم شد! فایل موقت هم از روی کامپیوتر پاک شد.")
@@ -888,6 +932,66 @@ HELP = (
     "✂️ برش: لینک رو با بازه زمانی بفرست، مثلاً لینک + 2:00-5:00\n"
     "📃 چند لینک یا پلی‌لیست هم می‌تونی بفرستی؛ صف می‌بندم."
 )
+
+
+def menu_rows(token: str, cat: str) -> list:
+    """Categorized glass-button menu: main categories, then submenus."""
+    job = pending.get(token) or {}
+    back = [{"text": "⬅️ برگشت", "callback_data": f"cat:{token}:main"}]
+    if cat == "video":
+        rows, row = [], []
+        for h, size in job.get("choices", []):
+            label = f"🎬 {h}p" + (" ⭐" if h == 720 else "") + size
+            row.append({"text": label, "callback_data": f"q:{token}:{h}"})
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        if job.get("best"):
+            rows.append([{"text": "🎬 بهترین کیفیت",
+                          "callback_data": f"q:{token}:best"}])
+        rows.append([{"text": "🗜 فشرده یه‌تکه (زیر ۵۰ مگ)",
+                      "callback_data": f"q:{token}:compress"}])
+        rows.append(back)
+        return rows
+    if cat == "audio":
+        return [[{"text": "🎵 صدا 192K",
+                  "callback_data": f"q:{token}:audio192"},
+                 {"text": "🎵 صدا 320K",
+                  "callback_data": f"q:{token}:audio320"}], back]
+    if cat == "subs":
+        return [[{"text": "🇮🇷 زیرنویس فارسی چسبیده روی ویدیو",
+                  "callback_data": f"cat:{token}:fasubq"}],
+                [{"text": "💬 زیرنویس آماده سایت (فایل جدا)",
+                  "callback_data": f"q:{token}:subs"}], back]
+    if cat == "fasubq":
+        rows, row = [], []
+        for h, size in job.get("choices", []):
+            label = f"🇮🇷 {h}p" + (" ⭐" if h == 720 else "") + size
+            row.append({"text": label,
+                        "callback_data": f"q:{token}:fasub{h}"})
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        if job.get("best"):
+            rows.append([{"text": "🇮🇷 بهترین کیفیت",
+                          "callback_data": f"q:{token}:fasubbest"}])
+        rows.append([{"text": "⬅️ برگشت",
+                      "callback_data": f"cat:{token}:subs"}])
+        return rows
+    if cat == "tools":
+        return [[{"text": "🎞 GIF", "callback_data": f"q:{token}:gif"},
+                 {"text": "🏷 استیکر ویدیویی",
+                  "callback_data": f"q:{token}:sticker"}], back]
+    return [
+        [{"text": "🎬 کیفیت ویدیو", "callback_data": f"cat:{token}:video"},
+         {"text": "🎵 فقط صدا", "callback_data": f"cat:{token}:audio"}],
+        [{"text": "💬 زیرنویس", "callback_data": f"cat:{token}:subs"},
+         {"text": "🛠 ابزارها", "callback_data": f"cat:{token}:tools"}],
+    ]
 
 
 def prepare_choices(chat_id: int, status_id: int, url: str,
@@ -953,35 +1057,10 @@ def prepare_choices(chat_id: int, status_id: int, url: str,
         choices = [360, 720]
     token = uuid.uuid4().hex[:12]
     pending[token] = {"url": url, "chat_id": chat_id, "ts": time.time(),
-                      "trim": trim}
-    rows, row = [], []
-    for h in choices:
-        label = f"🎬 {h}p" + (" ⭐" if h == 720 else "") + size_for(h)
-        row.append({"text": label, "callback_data": f"q:{token}:{h}"})
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    last = []
-    if not heights or max(heights) > 1080:
-        last.append({"text": "🎬 بهترین کیفیت",
-                     "callback_data": f"q:{token}:best"})
-    last.append({"text": "🎵 صدا 192K", "callback_data": f"q:{token}:audio192"})
-    last.append({"text": "🎵 صدا 320K", "callback_data": f"q:{token}:audio320"})
-    rows.append(last)
-    rows.append([
-        {"text": "🗜 فشرده یه‌تکه", "callback_data": f"q:{token}:compress"},
-        {"text": "💬 با زیرنویس", "callback_data": f"q:{token}:subs"},
-    ])
-    rows.append([
-        {"text": "🇮🇷 زیرنویس فارسی چسبیده",
-         "callback_data": f"q:{token}:fasub"},
-    ])
-    rows.append([
-        {"text": "🎞 GIF", "callback_data": f"q:{token}:gif"},
-        {"text": "🏷 استیکر", "callback_data": f"q:{token}:sticker"},
-    ])
+                      "trim": trim, "title": title,
+                      "choices": [(h, size_for(h)) for h in choices],
+                      "best": (not heights or max(heights) > 1080)}
+    rows = menu_rows(token, "main")
     dur_text = ""
     if duration:
         dur_text = f"\n⏱ مدت: {int(duration) // 60}:{int(duration) % 60:02d}"
@@ -1167,7 +1246,7 @@ def handle_message(msg: dict) -> None:
     user_id = (msg.get("from") or {}).get("id")
     text = (msg.get("text") or "").strip()
 
-    if text.startswith("/start"):
+    if text.startswith(("/start", "/help")):
         parts = text.split(maxsplit=1)
         code = parts[1].strip() if len(parts) > 1 else ""
         if not state.get("owner_id") and code:
@@ -1318,6 +1397,21 @@ def handle_callback(cb: dict) -> None:
                          ("هر بار کیفیت رو می‌پرسم." if value == "ask"
                           else f"از حالا خودکار با کیفیت {value} دانلود می‌کنم."))
         return
+    if data.startswith("cat:"):
+        try:
+            _, token, cat = data.split(":", 2)
+        except Exception:
+            return
+        if token not in pending:
+            if chat0 and mid0:
+                edit_message(chat0, mid0,
+                             "این انتخاب منقضی شده؛ لینک رو دوباره بفرست.")
+            return
+        title = pending[token].get("title") or "ویدیو"
+        edit_message(chat0, mid0,
+                     f"🎞 {title[:200]}\n\nیه دسته رو انتخاب کن:",
+                     {"inline_keyboard": menu_rows(token, cat)})
+        return
     try:
         _, token, quality = data.split(":", 2)
     except Exception:
@@ -1367,6 +1461,7 @@ def main() -> None:
     try:
         api_call("setMyCommands", {"commands": [
             {"command": "start", "description": "شروع و راهنما"},
+            {"command": "help", "description": "راهنما"},
             {"command": "cookies", "description": "وضعیت فایل کوکی"},
             {"command": "deletecookies", "description": "حذف فایل کوکی"},
             {"command": "cancel", "description": "لغو دانلود منتظر کوکی"},

@@ -10,11 +10,12 @@ Type=simple
 WorkingDirectory=/home/hatch/workspace/matin/02-messengers/telegram/video-downloader-bot
 ExecStart=/home/hatch/workspace/matin/02-messengers/telegram/video-downloader-bot/.venv/bin/python /home/hatch/workspace/matin/02-messengers/telegram/video-downloader-bot/bot.py
 EnvironmentFile=-/etc/environment
+Environment=HOME=/home/hatch
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30
 KillMode=control-group
-MemoryMax=2G
+MemoryMax=4G
 StandardOutput=journal
 StandardError=journal
 

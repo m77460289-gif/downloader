@@ -188,8 +188,11 @@ def main() -> int:
         print(f"[{seg.start:.1f}-{seg.end:.1f}] {text}", flush=True)
     audio.unlink(missing_ok=True)
 
-    style = ("FontName=Noto Sans Arabic,FontSize=13,Bold=1,"
-             "PrimaryColour=&HFFFFFF,OutlineColour=&H80000000,"
+    font_size = os.environ.get("SUB_FONT_SIZE", "13")
+    colour = ("&H00FFFF" if os.environ.get("SUB_FONT_COLOR") == "yellow"
+              else "&HFFFFFF")
+    style = (f"FontName=Noto Sans Arabic,FontSize={font_size},Bold=1,"
+             f"PrimaryColour={colour},OutlineColour=&H80000000,"
              "BorderStyle=3,Outline=2,Shadow=0,MarginV=18,Alignment=2")
     srt_arg = str(out_srt).replace("\\", "/").replace(":", "\\:")
     subprocess.run(

@@ -77,7 +77,7 @@ URL_RE = re.compile(r"https?://[^\s<>\"]+")
 
 state_lock = threading.Lock()
 pending: dict[str, dict] = {}
-executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="download")
+executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="download")
 active_jobs: dict = {}  # job_id -> {"proc": Popen|None, "cancelled": bool}
 
 
@@ -258,8 +258,10 @@ class DownloadError(Exception):
     pass
 
 
-def run(cmd: list[str], timeout: float) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def run(cmd: list[str], timeout: float,
+        env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=timeout, env=env)
 
 
 def cookie_args() -> list[str]:
@@ -499,6 +501,19 @@ def _fallback_engines(url: str, quality: str, workdir: Path,
 
 def download(url: str, quality: str, workdir: Path, progress_cb=None,
              job_id: str | None = None, trim: str | None = None) -> Path:
+    if "spotify.com" in url:
+        # Spotify audio itself is DRM; spotdl finds the same track on
+        # YouTube Music and downloads it as MP3 with cover/metadata.
+        proc = run([str(ALT_BIN / "spotdl"), "download", url,
+                    "--output", str(workdir / "{title}.{output-ext}"),
+                    "--format", "mp3", "--bitrate", "320k"],
+                   timeout=900)
+        files = [f for f in workdir.iterdir() if f.is_file()]
+        if proc.returncode != 0 or not files:
+            tail = (proc.stdout or proc.stderr or "").strip().splitlines()
+            raise DownloadError(tail[-1][:300] if tail
+                                else "دانلود اسپاتیفای انجام نشد")
+        return max(files, key=lambda f: f.stat().st_size)
     # Same YouTube player rollout can break the download stage too:
     # retry through other player clients before giving up.
     clients = [None, "mweb", "web_embedded"]
@@ -701,7 +716,12 @@ def record_history(title: str, url: str, quality: str) -> None:
     hist = [h for h in state.get("history", []) if h.get("url") != url]
     hist.append({"title": title[:120], "url": url, "quality": quality,
                  "ts": time.time()})
-    update_state(history=hist[-20:])
+    stats = dict(state.get("stats") or {})
+    stats["total"] = int(stats.get("total") or 0) + 1
+    by_q = dict(stats.get("by_quality") or {})
+    by_q[quality] = int(by_q.get(quality) or 0) + 1
+    stats["by_quality"] = by_q
+    update_state(history=hist[-20:], stats=stats)
 
 
 def fetch_site_subs(url: str, workdir: Path) -> list[Path]:
@@ -717,6 +737,25 @@ def fetch_site_subs(url: str, workdir: Path) -> list[Path]:
     except Exception:
         pass
     return sorted(workdir.glob("*.srt"))
+
+
+def summarize_srt(path: Path) -> str:
+    """Extractive summary: evenly spaced sentences from the subtitle."""
+    try:
+        lines = [ln.strip() for ln in
+                 path.read_text(encoding="utf-8").splitlines()
+                 if ln.strip() and not ln.strip().isdigit()
+                 and "-->" not in ln]
+    except Exception:
+        return ""
+    text = " ".join(lines)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!؟])\s+", text)
+                 if len(s.strip()) > 15]
+    if len(sentences) <= 5:
+        return text[:600]
+    step = len(sentences) / 5
+    picked = [sentences[int(i * step)] for i in range(5)]
+    return "\n".join("• " + s for s in picked)[:900]
 
 
 def process_job(chat_id: int, status_id: int, url: str, quality: str,
@@ -806,10 +845,15 @@ def process_job(chat_id: int, status_id: int, url: str, quality: str,
                                  "می‌کشه…")
                     burned = workdir / "fasub.mp4"
                     srt = workdir / "fa.srt"
+                    sub_env = dict(os.environ)
+                    sub_env["SUB_FONT_SIZE"] = str(
+                        state.get("sub_font_size") or 13)
+                    sub_env["SUB_FONT_COLOR"] = str(
+                        state.get("sub_font_color") or "white")
                     proc = run([str(ALT_BIN / "python"),
                                 str(BASE / "subtitle.py"),
                                 str(media), str(burned), str(srt)],
-                               timeout=3600)
+                               timeout=3600, env=sub_env)
                     if proc.returncode != 0 or not burned.is_file():
                         tail = (proc.stderr or "").strip().splitlines()
                         raise DownloadError(
@@ -892,9 +936,23 @@ def process_job(chat_id: int, status_id: int, url: str, quality: str,
                         "(سایت محدودیت گذاشته)؛ ویدیو رو فرستادم. "
                         "اگه زیرنویس فارسی می‌خوای، دکمه «زیرنویس فارسی "
                         "چسبیده» رو بزن تا خودم بسازمش.")
+            if quality.startswith("fasub") and (workdir / "fa.srt").is_file():
+                summary = summarize_srt(workdir / "fa.srt")
+                if summary:
+                    send_message(chat_id, "📝 خلاصه ویدیو:\n" + summary)
             record_history(title, url, quality)
-            edit_message(chat_id, status_id,
-                         "✅ تموم شد! فایل موقت هم از روی کامپیوتر پاک شد.")
+            token = uuid.uuid4().hex[:12]
+            pending[token] = {
+                "url": url, "chat_id": chat_id, "ts": time.time(),
+                "trim": trim, "title": title,
+                "choices": [(360, ""), (480, ""), (720, ""), (1080, "")],
+                "best": True}
+            edit_message(
+                chat_id, status_id,
+                "✅ تموم شد! فایل موقت هم از روی کامپیوتر پاک شد.",
+                {"inline_keyboard": [[
+                    {"text": "🔁 دانلود با کیفیت یا حالت دیگه",
+                     "callback_data": f"cat:{token}:main"}]]})
             log("job done:", title[:80])
         except CancelledError:
             edit_message(chat_id, status_id, "❌ دانلود لغو شد و فایل موقت پاک شد.")
@@ -996,6 +1054,10 @@ def menu_rows(token: str, cat: str) -> list:
 
 def prepare_choices(chat_id: int, status_id: int, url: str,
                     trim: str | None = None) -> None:
+    if "spotify.com" in url or "soundcloud.com" in url:
+        edit_message(chat_id, status_id, "🎵 موزیک رو دارم دانلود می‌کنم…")
+        process_job(chat_id, status_id, url, "audio320", trim)
+        return
     """Probe the link and show glass buttons for the qualities that exist."""
     try:
         info = probe(url)
@@ -1331,6 +1393,13 @@ def handle_message(msg: dict) -> None:
              {"text": "🎬 بهترین", "callback_data": "set:best"}],
             [{"text": "🎵 صدا 192K", "callback_data": "set:audio192"},
              {"text": "🗜 فشرده یه‌تکه", "callback_data": "set:compress"}],
+            [{"text": "🔤 فونت زیرنویس: کوچیک",
+              "callback_data": "setfont:11"},
+             {"text": "🔤 متوسط", "callback_data": "setfont:13"},
+             {"text": "🔤 بزرگ", "callback_data": "setfont:16"}],
+            [{"text": "🎨 رنگ زیرنویس: سفید",
+              "callback_data": "setcolor:white"},
+             {"text": "🎨 زرد", "callback_data": "setcolor:yellow"}],
         ]
         send_message(chat_id,
                      f"⚙️ کیفیت پیش‌فرض الان: {current}\n"
@@ -1350,8 +1419,20 @@ def handle_message(msg: dict) -> None:
                               "ts": time.time(), "trim": None}
             rows.append([{"text": f"⬇️ {h['title'][:45]}",
                           "callback_data": f"q:{token}:{h['quality']}"}])
+        rows.append([{"text": "🗑 پاک کردن تاریخچه",
+                      "callback_data": "histclear"}])
         send_message(chat_id, "🕘 دانلودهای قبلی؛ بزن تا دوباره دانلود کنم:",
                      {"inline_keyboard": rows})
+        return
+
+    if text.startswith("/stats"):
+        stats = state.get("stats") or {}
+        total = int(stats.get("total") or 0)
+        by_q = stats.get("by_quality") or {}
+        lines = [f"📊 مجموع دانلودها: {total}"]
+        for q, n in sorted(by_q.items(), key=lambda kv: -kv[1])[:8]:
+            lines.append(f"• {q}: {n}")
+        send_message(chat_id, "\n".join(lines))
         return
 
     urls = [u.rstrip(").,،") for u in URL_RE.findall(text)]
@@ -1387,6 +1468,21 @@ def handle_callback(cb: dict) -> None:
             job["cancelled"] = True
             if job.get("proc"):
                 job["proc"].kill()
+        return
+    if data == "histclear":
+        update_state(history=[])
+        if chat0 and mid0:
+            edit_message(chat0, mid0, "🗑 تاریخچه پاک شد.")
+        return
+    if data.startswith("setfont:"):
+        update_state(sub_font_size=int(data.split(":", 1)[1]))
+        if chat0 and mid0:
+            edit_message(chat0, mid0, "🔤 اندازه فونت زیرنویس ذخیره شد.")
+        return
+    if data.startswith("setcolor:"):
+        update_state(sub_font_color=data.split(":", 1)[1])
+        if chat0 and mid0:
+            edit_message(chat0, mid0, "🎨 رنگ فونت زیرنویس ذخیره شد.")
         return
     if data.startswith("set:"):
         value = data.split(":", 1)[1]
@@ -1468,6 +1564,7 @@ def main() -> None:
             {"command": "setup2gb", "description": "فعال‌سازی ارسال تا ۲ گیگابایت"},
             {"command": "settings", "description": "کیفیت پیش‌فرض دانلود"},
             {"command": "history", "description": "تاریخچه دانلودها"},
+            {"command": "stats", "description": "آمار دانلودها"},
         ]})
     except Exception:
         pass

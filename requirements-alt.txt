@@ -1,0 +1,4 @@
+gallery-dl
+streamlink
+faster-whisper
+argostranslate

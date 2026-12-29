@@ -1,0 +1,8 @@
+.venv/
+.venv-alt/
+__pycache__/
+state.json
+cookies.txt
+local-api/
+models/
+*.part

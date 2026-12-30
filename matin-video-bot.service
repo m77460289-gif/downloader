@@ -15,7 +15,7 @@ Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30
 KillMode=control-group
-MemoryMax=4G
+MemoryMax=6G
 StandardOutput=journal
 StandardError=journal
 

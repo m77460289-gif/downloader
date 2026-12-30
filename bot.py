@@ -858,7 +858,8 @@ def process_job(chat_id: int, status_id: int, url: str, quality: str,
                         tail = (proc.stderr or "").strip().splitlines()
                         raise DownloadError(
                             "زیرنویس فارسی نشد: " +
-                            (tail[-1][:200] if tail else "خطای نامشخص"))
+                            (tail[-1][:200] if tail else
+                             f"پردازش زیرنویس متوقف شد (کد {proc.returncode})"))
                     media.unlink(missing_ok=True)
                     media = burned
                 if quality == "compress" and media.stat().st_size > upload_limit():

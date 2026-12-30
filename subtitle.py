@@ -121,11 +121,15 @@ def translate_to_fa(texts: list[str], lang: str) -> list[str]:
                 str(NLLB_DIR), device="cpu", compute_type="int8")
             batch = [[src] + sp.encode(fix_idioms(t), out_type=str)
                      + ["</s>"] if t else [src, "</s>"] for t in texts]
-            results = translator.translate_batch(
-                batch, target_prefix=[["pes_Arab"]] * len(batch),
-                beam_size=4)
-            return [sp.decode(r.hypotheses[0][1:]) if t else t
-                    for r, t in zip(results, texts)]
+            out = []
+            for i in range(0, len(batch), 16):
+                part = batch[i:i + 16]
+                results = translator.translate_batch(
+                    part, target_prefix=[["pes_Arab"]] * len(part),
+                    beam_size=2)
+                out.extend(sp.decode(r.hypotheses[0][1:])
+                           for r in results)
+            return [o if t else t for o, t in zip(out, texts)]
         except Exception as exc:
             print(f"NLLB failed, falling back to Argos: {exc}", flush=True)
     from argostranslate import translate
@@ -150,16 +154,44 @@ def main() -> int:
     samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
     from faster_whisper import WhisperModel
-    model = WhisperModel(str(MODEL_DIR), device="cpu", compute_type="int8")
-    segments, info = model.transcribe(samples, vad_filter=True)
-    segments = list(segments)
-    lang = info.language or "en"
+    # Long videos use the small model: medium is accurate but takes
+    # longer than the video itself on CPU.
+    duration_s = len(samples) / 16000
+    small = BASE / "models" / "faster-whisper-small"
+    model_dir = small if duration_s > 600 and small.is_dir() else MODEL_DIR
+    print(f"whisper model={model_dir.name} duration={duration_s:.0f}s",
+          flush=True)
+    model = WhisperModel(str(model_dir), device="cpu",
+                         compute_type="int8", cpu_threads=2)
+    # Transcribe in 5-minute chunks: whole-audio transcription of a
+    # long video peaks over the memory limit and gets OOM-killed.
+    from types import SimpleNamespace
+    segments, lang = [], None
+    chunk = 300 * 16000
+    for start in range(0, len(samples), chunk):
+        part = samples[start:start + chunk]
+        segs, info = model.transcribe(part, vad_filter=True, beam_size=1)
+        offset = start / 16000
+        for seg in segs:
+            segments.append(SimpleNamespace(
+                start=seg.start + offset, end=seg.end + offset,
+                text=seg.text))
+        lang = lang or info.language
+        print(f"chunk {offset:.0f}s done, segments={len(segments)}",
+              flush=True)
+    lang = lang or "en"
     print(f"language={lang} segments={len(segments)}", flush=True)
     if not segments:
         print("no speech found", file=sys.stderr)
         return 2
 
     texts = [seg.text.strip() for seg in segments]
+    # Free Whisper before loading the translator / burning, or the
+    # combined peak memory gets the process OOM-killed on long videos.
+    if lang == "fa" or lang in NLLB_LANGS:
+        del model, samples
+        import gc
+        gc.collect()
     if lang != "fa":
         # Direct NLLB translation from the detected language when
         # possible; otherwise Whisper translates to English first and
@@ -170,10 +202,13 @@ def main() -> int:
                 texts = translate_to_fa(texts, lang)
             else:
                 en_segments, _ = model.transcribe(
-                    samples, task="translate", vad_filter=True)
+                    samples, task="translate", vad_filter=True, beam_size=1)
                 en_texts = [seg.text.strip() for seg in en_segments]
                 if len(en_texts) == len(texts):
                     texts = en_texts
+                del model, samples
+                import gc
+                gc.collect()
                 texts = translate_to_fa(texts, "en")
         except Exception as exc:
             print(f"translation failed, keeping original text: {exc}",
@@ -198,6 +233,7 @@ def main() -> int:
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error", "-i", str(src),
          "-vf", f"subtitles='{srt_arg}':force_style='{style}'",
+         "-c:v", "libx264", "-preset", "veryfast", "-threads", "2",
          "-c:a", "copy", str(out_video)],
         check=True, timeout=3600)
     print("burned ok", flush=True)

@@ -108,8 +108,57 @@ NLLB_LANGS = {
 }
 
 
+HYMT2_LANGS = {"en", "ja", "ar", "tr", "de", "fr", "es", "ru", "ko",
+               "zh", "hi", "ur", "it", "pt", "nl", "pl", "uk", "th",
+               "vi", "id", "ms", "he", "bn", "ta", "te", "mr", "gu"}
+
+
+def hymt2_translate(texts, lang):
+    """Hy-MT2-1.8B: context-aware subtitle translation in batches,
+    so idioms/metaphors are translated by meaning. None on failure."""
+    model_path = BASE / "models" / "hymt2" / "Hy-MT2-1.8B-Q6_K.gguf"
+    if lang not in HYMT2_LANGS or not model_path.is_file():
+        return None
+    import re as _re
+    from llama_cpp import Llama
+    llm = Llama(str(model_path), n_ctx=4096, n_threads=2, verbose=False)
+    out = []
+    batch_size = 20
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i + batch_size]
+        numbered = "\n".join(f"{j + 1}. {t}" for j, t in enumerate(batch))
+        prompt = ("Translate these subtitle lines into natural spoken "
+                  "Persian. Keep the same numbering, one translation "
+                  "per line, no explanation. Translate idioms and "
+                  "metaphors by their meaning, not word by word. "
+                  "Keep names unchanged.\n\n" + numbered)
+        resp = llm.create_chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1, max_tokens=1500)
+        content = resp["choices"][0]["message"]["content"]
+        parsed = {}
+        for line in content.splitlines():
+            m = _re.match(r"\s*(\d+)[.)]\s*(.+)", line)
+            if m:
+                parsed[int(m.group(1))] = m.group(2).strip()
+        if len(parsed) < len(batch):
+            print(f"hymt2 batch incomplete {len(parsed)}/{len(batch)}",
+                  flush=True)
+            return None
+        out.extend(parsed[j + 1] for j in range(len(batch)))
+        print(f"hymt2 translated {len(out)}/{len(texts)}", flush=True)
+    del llm
+    return out
+
+
 def translate_to_fa(texts: list[str], lang: str) -> list[str]:
-    """NLLB-200 (600M) first, Argos as fallback, original text last."""
+    """Hy-MT2 first, NLLB-200 fallback, Argos last."""
+    try:
+        result = hymt2_translate(texts, lang)
+        if result:
+            return result
+    except Exception as exc:
+        print(f"Hy-MT2 failed, falling back to NLLB: {exc}", flush=True)
     src = NLLB_LANGS.get(lang)
     if src and (NLLB_DIR / "model.bin").is_file():
         try:

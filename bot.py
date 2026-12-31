@@ -847,7 +847,7 @@ def process_job(chat_id: int, status_id: int, url: str, quality: str,
                     srt = workdir / "fa.srt"
                     sub_env = dict(os.environ)
                     sub_env["SUB_FONT_SIZE"] = str(
-                        state.get("sub_font_size") or 13)
+                        state.get("sub_font_size") or 19)
                     sub_env["SUB_FONT_COLOR"] = str(
                         state.get("sub_font_color") or "white")
                     proc = run([str(ALT_BIN / "python"),
@@ -984,6 +984,8 @@ HELP = (
     "🍪 اگه سایتی لاگین خواست (ویدیوی خصوصی، محدودیت سنی و…): فایل "
     "cookies.txt رو همین‌جا برام بفرست تا ذخیره‌ش کنم و با حساب خودت "
     "دانلود کنم.\n"
+    "🎬 فایل ویدیو هم می‌تونی بفرستی تا زیرنویس فارسی روش بزنم "
+    "(تا ۲۰ مگابایت).\n"
     "/cookies — وضعیت کوکی‌ها\n"
     "/deletecookies — حذف کوکی‌ها\n"
     "/settings — کیفیت پیش‌فرض\n"
@@ -1172,6 +1174,77 @@ def resume_cookie_queue() -> None:
             executor.submit(prepare_choices, job["chat_id"],
                             status["message_id"], job["url"], job.get("trim"))
     log("resumed cookie queue:", len(queue))
+
+
+
+def handle_uploaded_video(chat_id: int, file: dict, name: str) -> None:
+    """Owner sends a video file; burn Persian subtitles and send it back.
+
+    Cloud Bot API only lets the bot download files up to 20 MB.
+    """
+    size = file.get("file_size") or 0
+    if not LOCAL_MODE and size > 20 * 1024 * 1024:
+        send_message(
+            chat_id,
+            "⚠️ این فایل بزرگ‌تر از ۲۰ مگابایته و تلگرام اجازه نمی‌ده "
+            "ربات دانلودش کنه. نسخه کوچیک‌ترش رو بفرست یا لینکش رو بده.")
+        return
+    status = send_message(chat_id, "🎙 ویدیو رو گرفتم؛ دارم زیرنویس "
+                                   "فارسی روش می‌زنم…")
+    status_id = status["message_id"]
+    workdir = Path(tempfile.mkdtemp(prefix="matin-dl-"))
+    try:
+        file_info = api_call("getFile", {"file_id": file["file_id"]})
+        file_path = file_info["file_path"]
+        suffix = Path(name or file_path).suffix or ".mp4"
+        media = workdir / f"media{suffix}"
+        if LOCAL_MODE and file_path.startswith("/"):
+            shutil.copyfile(file_path, media)
+            Path(file_path).unlink(missing_ok=True)
+        else:
+            entry = dynamic_credential_entry(CREDENTIAL)
+            surrogate = str(entry["surrogate"]).strip()
+            url = f"https://{API_HOST}/file/bot{surrogate}/{file_path}"
+            req = urllib.request.Request(url, method="GET")
+            with _opener.open(req, timeout=300) as resp, \
+                    open(media, "wb") as out:
+                shutil.copyfileobj(resp, out)
+        media = ensure_mp4(media, workdir)
+        burned = workdir / "fasub.mp4"
+        srt = workdir / "fa.srt"
+        sub_env = dict(os.environ)
+        sub_env["SUB_FONT_SIZE"] = str(state.get("sub_font_size") or 19)
+        sub_env["SUB_FONT_COLOR"] = str(state.get("sub_font_color")
+                                        or "white")
+        proc = run([str(ALT_BIN / "python"), str(BASE / "subtitle.py"),
+                    str(media), str(burned), str(srt)],
+                   timeout=3600, env=sub_env)
+        if proc.returncode != 0 or not burned.is_file():
+            tail = (proc.stderr or "").strip().splitlines()
+            raise DownloadError(
+                "زیرنویس فارسی نشد: " +
+                (tail[-1][:200] if tail else
+                 f"پردازش زیرنویس متوقف شد (کد {proc.returncode})"))
+        duration, width, height = ffprobe(burned)
+        send_video_file(chat_id, burned, "🇮🇷 با زیرنویس فارسی",
+                        duration, width, height)
+        if srt.is_file():
+            api_upload("sendDocument",
+                       {"chat_id": chat_id,
+                        "caption": "زیرنویس فارسی (فایل جدا)"},
+                       "document", srt)
+            summary = summarize_srt(srt)
+            if summary:
+                send_message(chat_id, "📝 خلاصه ویدیو:\n" + summary)
+        edit_message(chat_id, status_id,
+                     "✅ تموم شد! فایل موقت هم پاک شد.")
+        log("uploaded video subtitled")
+    except Exception as exc:
+        edit_message(chat_id, status_id,
+                     f"❌ نشد متین:\n{error_text(exc)}")
+        log("uploaded video failed:", repr(exc)[:200])
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def handle_cookie_document(chat_id: int, doc: dict) -> None:
@@ -1379,8 +1452,20 @@ def handle_message(msg: dict) -> None:
         send_message(chat_id, "لغو شد؛ دیگه منتظر کوکی برای اون لینک نیستم."
                      if waiting else "چیزی در انتظار کوکی نیست.")
 
+    if msg.get("video") or msg.get("video_note"):
+        vid = msg.get("video") or msg.get("video_note")
+        executor.submit(handle_uploaded_video, chat_id, vid,
+                        vid.get("file_name") or "video.mp4")
+        return
+
     if msg.get("document"):
-        handle_cookie_document(chat_id, msg["document"])
+        doc = msg["document"]
+        mime = doc.get("mime_type") or ""
+        if mime.startswith("video/"):
+            executor.submit(handle_uploaded_video, chat_id, doc,
+                            doc.get("file_name") or "video.mp4")
+        else:
+            handle_cookie_document(chat_id, doc)
         return
 
     if text.startswith("/settings"):
@@ -1395,9 +1480,9 @@ def handle_message(msg: dict) -> None:
             [{"text": "🎵 صدا 192K", "callback_data": "set:audio192"},
              {"text": "🗜 فشرده یه‌تکه", "callback_data": "set:compress"}],
             [{"text": "🔤 فونت زیرنویس: کوچیک",
-              "callback_data": "setfont:11"},
-             {"text": "🔤 متوسط", "callback_data": "setfont:13"},
-             {"text": "🔤 بزرگ", "callback_data": "setfont:16"}],
+              "callback_data": "setfont:13"},
+             {"text": "🔤 متوسط", "callback_data": "setfont:17"},
+             {"text": "🔤 بزرگ", "callback_data": "setfont:20"}],
             [{"text": "🎨 رنگ زیرنویس: سفید",
               "callback_data": "setcolor:white"},
              {"text": "🎨 زرد", "callback_data": "setcolor:yellow"}],

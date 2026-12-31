@@ -137,6 +137,72 @@ def translate_to_fa(texts: list[str], lang: str) -> list[str]:
             for t in texts]
 
 
+TINYASR_PACKS = {"en": "en-fa.tzf", "fa": "en-fa.tzf", "ja": "ja.tzf"}
+
+
+def tinyasr_transcribe(audio):
+    """Telegram TinyASR: ~35MB packs, far faster/lighter than Whisper.
+
+    Returns (segments, lang) or None to fall back to Whisper.
+    """
+    import json as _json
+    from types import SimpleNamespace
+    cli = BASE / "tinyasr_cli"
+    pack_dir = BASE / "models" / "tinyasr"
+    if not cli.is_file():
+        return None
+    raw = audio.with_suffix(".raw")
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(audio),
+                    "-ar", "16000", "-ac", "1", "-f", "s16le", str(raw)],
+                   check=True, timeout=900)
+    # Detect language with the en-fa pack first; ja needs its own pack.
+    def run_cli(pack, lang):
+        return subprocess.run(
+            [str(cli), str(pack_dir / pack),
+             str(pack_dir / "silero_vad.onnx"), lang,
+             str(pack_dir / "tinylid.bin"), str(raw)],
+            capture_output=True, text=True, timeout=7200)
+    proc = run_cli("en-fa.tzf", "auto")
+    if proc.returncode != 0:
+        print(f"tinyasr failed: {proc.stderr[-300:]}", flush=True)
+        return None
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    lang = _json.loads(lines[0]).get("lang", "en")
+    if lang == "ja":
+        proc = run_cli("ja.tzf", "ja")
+        if proc.returncode != 0:
+            return None
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()][1:]
+    elif lang not in TINYASR_PACKS:
+        print(f"tinyasr: no pack for {lang}, whisper fallback", flush=True)
+        return None
+    else:
+        lines = lines[1:]
+    words = []
+    for ln in lines:
+        words.extend(_json.loads(ln))
+    if not words:
+        return None
+    # Group words into subtitle segments.
+    segments, cur = [], [words[0]]
+    for w in words[1:]:
+        gap = w["start"] - cur[-1]["end"]
+        span = w["end"] - cur[0]["start"]
+        if gap > 0.8 or span > 7 or cur[-1]["text"].endswith(
+                (".", "!", "?", "。", "؟")):
+            segments.append(cur)
+            cur = [w]
+        else:
+            cur.append(w)
+    segments.append(cur)
+    joiner = "" if lang == "ja" else " "
+    result = [SimpleNamespace(
+        start=s[0]["start"], end=s[-1]["end"],
+        text=joiner.join(w["text"] for w in s)) for s in segments]
+    print(f"tinyasr lang={lang} segments={len(result)}", flush=True)
+    return result, lang
+
+
 def main() -> int:
     src, out_video, out_srt = (Path(a) for a in sys.argv[1:4])
     workdir = out_video.parent
@@ -153,6 +219,24 @@ def main() -> int:
         frames = wav.readframes(wav.getnframes())
     samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
+    tiny = None
+    try:
+        tiny = tinyasr_transcribe(audio)
+    except Exception as exc:
+        print(f"tinyasr error, whisper fallback: {exc}", flush=True)
+    if tiny:
+        segments, lang = tiny
+        model = None
+        samples = None
+        texts = [seg.text.strip() for seg in segments]
+        if lang != "fa":
+            try:
+                if lang in NLLB_LANGS:
+                    texts = translate_to_fa(texts, lang)
+            except Exception as exc:
+                print(f"translation failed, keeping original: {exc}",
+                      flush=True)
+        return finish(src, out_video, out_srt, segments, texts)
     from faster_whisper import WhisperModel
     # Long videos use the small model: medium is accurate but takes
     # longer than the video itself on CPU.
@@ -214,6 +298,10 @@ def main() -> int:
             print(f"translation failed, keeping original text: {exc}",
                   flush=True)
 
+    return finish(src, out_video, out_srt, segments, texts, audio)
+
+
+def finish(src, out_video, out_srt, segments, texts, audio=None):
     lines = []
     for i, (seg, text) in enumerate(zip(segments, texts), 1):
         lines.append(f"{i}\n{srt_time(seg.start)} --> {srt_time(seg.end)}\n"
@@ -221,18 +309,21 @@ def main() -> int:
     out_srt.write_text("\n".join(lines), encoding="utf-8")
     for seg, text in zip(segments, texts):
         print(f"[{seg.start:.1f}-{seg.end:.1f}] {text}", flush=True)
-    audio.unlink(missing_ok=True)
+    if audio is not None:
+        audio.unlink(missing_ok=True)
 
-    font_size = os.environ.get("SUB_FONT_SIZE", "13")
+    font_size = os.environ.get("SUB_FONT_SIZE", "19")
     colour = ("&H00FFFF" if os.environ.get("SUB_FONT_COLOR") == "yellow"
               else "&HFFFFFF")
-    style = (f"FontName=Noto Sans Arabic,FontSize={font_size},Bold=1,"
-             f"PrimaryColour={colour},OutlineColour=&H80000000,"
-             "BorderStyle=3,Outline=2,Shadow=0,MarginV=18,Alignment=2")
+    # Anime style: bold white text, thick black outline, no box.
+    style = (f"FontName=Vazirmatn,FontSize={font_size},Bold=1,"
+             f"PrimaryColour={colour},OutlineColour=&H000000,"
+             "BorderStyle=1,Outline=3,Shadow=1,MarginV=18,Alignment=2")
     srt_arg = str(out_srt).replace("\\", "/").replace(":", "\\:")
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error", "-i", str(src),
-         "-vf", f"subtitles='{srt_arg}':force_style='{style}'",
+         "-vf", (f"subtitles='{srt_arg}':fontsdir='{BASE / 'fonts'}'"
+                 f":force_style='{style}'"),
          "-c:v", "libx264", "-preset", "veryfast", "-threads", "2",
          "-c:a", "copy", str(out_video)],
         check=True, timeout=3600)

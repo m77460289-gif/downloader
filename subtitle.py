@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Persian burned-in subtitles for Matin's video bot.
 
-Pipeline (all local, no Muse in the loop):
-  video -> audio -> faster-whisper (small, int8) transcription in the
-  original language -> Argos Translate to Persian when needed ->
-  fa.srt -> ffmpeg burns the subtitles into the video.
+Pipeline (all local, one model per job):
+  video -> audio -> Telegram TinyASR transcription -> Hy-MT2-1.8B
+  translation to Persian -> fa.srt -> ffmpeg burns it in.
 
 Usage: subtitle.py <input_video> <output_video> <output_srt>
-Run with .venv-alt/bin/python (faster-whisper + argostranslate live there).
+Run with .venv-alt/bin/python (llama-cpp-python lives there).
 """
 
 from __future__ import annotations
@@ -17,15 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-os.environ.setdefault("ARGOS_CHUNK_TYPE", "MINISBD")
-
 BASE = Path(__file__).resolve().parent
-# Argos packages live under the workspace home; systemd would
-# otherwise look in /root and find no translator.
-os.environ["HOME"] = str(BASE.parents[4])
-_MEDIUM = BASE / "models" / "faster-whisper-medium"
-MODEL_DIR = _MEDIUM if (_MEDIUM / "model.bin").is_file() else (
-    BASE / "models" / "faster-whisper-small")
 
 
 
@@ -91,21 +82,6 @@ def srt_time(seconds: float) -> str:
 
 
 
-NLLB_DIR = BASE / "models" / "nllb-600m"
-# Whisper language code -> NLLB language code, for direct translation
-# into Persian without the lossy English middle step.
-NLLB_LANGS = {
-    "en": "eng_Latn", "ar": "arb_Arab", "tr": "tur_Latn",
-    "de": "deu_Latn", "fr": "fra_Latn", "es": "spa_Latn",
-    "ru": "rus_Cyrl", "ja": "jpn_Jpan", "ko": "kor_Hang",
-    "zh": "zho_Hans", "ur": "urd_Arab", "hi": "hin_Deva",
-    "it": "ita_Latn", "pt": "por_Latn", "nl": "nld_Latn",
-    "pl": "pol_Latn", "uk": "ukr_Cyrl", "az": "azj_Latn",
-    "ps": "pbt_Arab", "ku": "ckb_Arab", "sv": "swe_Latn",
-    "da": "dan_Latn", "no": "nob_Latn", "fi": "fin_Latn",
-    "el": "ell_Grek", "he": "heb_Hebr", "th": "tha_Thai",
-    "vi": "vie_Latn", "id": "ind_Latn", "ms": "zsm_Latn",
-}
 
 
 HYMT2_LANGS = {"en", "ja", "ar", "tr", "de", "fr", "es", "ru", "ko",
@@ -152,47 +128,26 @@ def hymt2_translate(texts, lang):
 
 
 def translate_to_fa(texts: list[str], lang: str) -> list[str]:
-    """Hy-MT2 first, NLLB-200 fallback, Argos last."""
-    try:
-        result = hymt2_translate(texts, lang)
-        if result:
-            return result
-    except Exception as exc:
-        print(f"Hy-MT2 failed, falling back to NLLB: {exc}", flush=True)
-    src = NLLB_LANGS.get(lang)
-    if src and (NLLB_DIR / "model.bin").is_file():
-        try:
-            import ctranslate2
-            import sentencepiece as spm
-            sp = spm.SentencePieceProcessor(
-                model_file=str(NLLB_DIR / "sentencepiece.bpe.model"))
-            translator = ctranslate2.Translator(
-                str(NLLB_DIR), device="cpu", compute_type="int8")
-            batch = [[src] + sp.encode(fix_idioms(t), out_type=str)
-                     + ["</s>"] if t else [src, "</s>"] for t in texts]
-            out = []
-            for i in range(0, len(batch), 16):
-                part = batch[i:i + 16]
-                results = translator.translate_batch(
-                    part, target_prefix=[["pes_Arab"]] * len(part),
-                    beam_size=2)
-                out.extend(sp.decode(r.hypotheses[0][1:])
-                           for r in results)
-            return [o if t else t for o, t in zip(out, texts)]
-        except Exception as exc:
-            print(f"NLLB failed, falling back to Argos: {exc}", flush=True)
-    from argostranslate import translate
-    return [translate.translate(fix_idioms(t), "en", "fa") if t else t
-            for t in texts]
+    """Hy-MT2 only; original text if it cannot run."""
+    result = hymt2_translate(texts, lang)
+    return result if result else texts
 
 
-TINYASR_PACKS = {"en": "en-fa.tzf", "fa": "en-fa.tzf", "ja": "ja.tzf"}
+TINYASR_PACKS = {
+    "en": "en-fa.tzf", "fa": "en-fa.tzf", "ja": "ja.tzf",
+    "ar": "ar.tzf", "es": "en-es-it-pt.tzf", "it": "en-es-it-pt.tzf",
+    "pt": "en-es-it-pt.tzf", "ru": "en-ru-uk.tzf", "uk": "en-ru-uk.tzf",
+    "fr": "fr-de.tzf", "de": "fr-de.tzf", "hi": "hi-mr-ur.tzf",
+    "mr": "hi-mr-ur.tzf", "ur": "hi-mr-ur.tzf", "id": "id-ms.tzf",
+    "ms": "id-ms.tzf", "ko": "ko.tzf", "tr": "tr-az.tzf",
+    "az": "tr-az.tzf", "zh": "zh.tzf", "ku": "ku.tzf",
+}
 
 
 def tinyasr_transcribe(audio):
     """Telegram TinyASR: ~35MB packs, far faster/lighter than Whisper.
 
-    Returns (segments, lang) or None to fall back to Whisper.
+    Returns (segments, lang) or None.
     """
     import json as _json
     from types import SimpleNamespace
@@ -217,14 +172,15 @@ def tinyasr_transcribe(audio):
         return None
     lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
     lang = _json.loads(lines[0]).get("lang", "en")
-    if lang == "ja":
-        proc = run_cli("ja.tzf", "ja")
+    pack = TINYASR_PACKS.get(lang)
+    if pack is None:
+        print(f"tinyasr: no pack for {lang}", flush=True)
+        return None
+    if pack != "en-fa.tzf":
+        proc = run_cli(pack, lang)
         if proc.returncode != 0:
             return None
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip()][1:]
-    elif lang not in TINYASR_PACKS:
-        print(f"tinyasr: no pack for {lang}, whisper fallback", flush=True)
-        return None
     else:
         lines = lines[1:]
     words = []
@@ -260,93 +216,18 @@ def main() -> int:
         ["ffmpeg", "-y", "-v", "error", "-i", str(src),
          "-vn", "-ac", "1", "-ar", "16000", str(audio)],
         check=True, timeout=900)
-
-    import wave
-
-    import numpy as np
-    with wave.open(str(audio)) as wav:
-        frames = wav.readframes(wav.getnframes())
-    samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-
-    tiny = None
-    try:
-        tiny = tinyasr_transcribe(audio)
-    except Exception as exc:
-        print(f"tinyasr error, whisper fallback: {exc}", flush=True)
-    if tiny:
-        segments, lang = tiny
-        model = None
-        samples = None
-        texts = [seg.text.strip() for seg in segments]
-        if lang != "fa":
-            try:
-                if lang in NLLB_LANGS:
-                    texts = translate_to_fa(texts, lang)
-            except Exception as exc:
-                print(f"translation failed, keeping original: {exc}",
-                      flush=True)
-        return finish(src, out_video, out_srt, segments, texts)
-    from faster_whisper import WhisperModel
-    # Long videos use the small model: medium is accurate but takes
-    # longer than the video itself on CPU.
-    duration_s = len(samples) / 16000
-    small = BASE / "models" / "faster-whisper-small"
-    model_dir = small if duration_s > 600 and small.is_dir() else MODEL_DIR
-    print(f"whisper model={model_dir.name} duration={duration_s:.0f}s",
-          flush=True)
-    model = WhisperModel(str(model_dir), device="cpu",
-                         compute_type="int8", cpu_threads=2)
-    # Transcribe in 5-minute chunks: whole-audio transcription of a
-    # long video peaks over the memory limit and gets OOM-killed.
-    from types import SimpleNamespace
-    segments, lang = [], None
-    chunk = 300 * 16000
-    for start in range(0, len(samples), chunk):
-        part = samples[start:start + chunk]
-        segs, info = model.transcribe(part, vad_filter=True, beam_size=1)
-        offset = start / 16000
-        for seg in segs:
-            segments.append(SimpleNamespace(
-                start=seg.start + offset, end=seg.end + offset,
-                text=seg.text))
-        lang = lang or info.language
-        print(f"chunk {offset:.0f}s done, segments={len(segments)}",
-              flush=True)
-    lang = lang or "en"
-    print(f"language={lang} segments={len(segments)}", flush=True)
-    if not segments:
+    tiny = tinyasr_transcribe(audio)
+    if not tiny:
         print("no speech found", file=sys.stderr)
         return 2
-
+    segments, lang = tiny
     texts = [seg.text.strip() for seg in segments]
-    # Free Whisper before loading the translator / burning, or the
-    # combined peak memory gets the process OOM-killed on long videos.
-    if lang == "fa" or lang in NLLB_LANGS:
-        del model, samples
-        import gc
-        gc.collect()
     if lang != "fa":
-        # Direct NLLB translation from the detected language when
-        # possible; otherwise Whisper translates to English first and
-        # that goes to Persian. Translation failure never loses the
-        # video: original text is burned instead.
         try:
-            if lang in NLLB_LANGS:
-                texts = translate_to_fa(texts, lang)
-            else:
-                en_segments, _ = model.transcribe(
-                    samples, task="translate", vad_filter=True, beam_size=1)
-                en_texts = [seg.text.strip() for seg in en_segments]
-                if len(en_texts) == len(texts):
-                    texts = en_texts
-                del model, samples
-                import gc
-                gc.collect()
-                texts = translate_to_fa(texts, "en")
+            texts = translate_to_fa(texts, lang)
         except Exception as exc:
-            print(f"translation failed, keeping original text: {exc}",
+            print(f"translation failed, keeping original: {exc}",
                   flush=True)
-
     return finish(src, out_video, out_srt, segments, texts, audio)
 
 

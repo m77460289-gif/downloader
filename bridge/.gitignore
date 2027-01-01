@@ -1,0 +1,6 @@
+token*.txt
+queue/
+outbox/
+state/
+__pycache__/
+*.bak

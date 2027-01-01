@@ -98,30 +98,63 @@ def hymt2_translate(texts, lang):
     import re as _re
     from llama_cpp import Llama
     llm = Llama(str(model_path), n_ctx=4096, n_threads=2, verbose=False)
-    out = []
-    batch_size = 20
-    for i in range(0, len(texts), batch_size):
-        batch = texts[i:i + batch_size]
-        numbered = "\n".join(f"{j + 1}. {t}" for j, t in enumerate(batch))
-        prompt = ("Translate these subtitle lines into natural spoken "
-                  "Persian. Keep the same numbering, one translation "
-                  "per line, no explanation. Translate idioms and "
-                  "metaphors by their meaning, not word by word. "
-                  "Keep names unchanged.\n\n" + numbered)
+
+    def ask(prompt):
         resp = llm.create_chat_completion(
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.1, max_tokens=1500)
-        content = resp["choices"][0]["message"]["content"]
+            temperature=0.2, max_tokens=1500)
+        return resp["choices"][0]["message"]["content"].strip()
+
+    def translate_batch(batch):
+        numbered = "\n".join(f"{j + 1}. {t}" for j, t in enumerate(batch))
+        prompt = ("Translate these anime subtitle lines into natural, "
+                  "emotional spoken Persian (colloquial, like Persian "
+                  "anime dubbing). The lines come from speech "
+                  "recognition, so silently fix obvious misheard words "
+                  "from context (for example 'which' where 'witch' is "
+                  "meant). Keep the same numbering, one translation "
+                  "per line, no explanation. Translate idioms and "
+                  "metaphors by their meaning and feeling, not word "
+                  "by word. Keep each line short enough to read as a "
+                  "subtitle. Keep names unchanged.\n\n" + numbered)
+        content = ask(prompt)
         parsed = {}
+        plain = []
         for line in content.splitlines():
-            m = _re.match(r"\s*(\d+)[.)]\s*(.+)", line)
+            line = line.strip()
+            if not line:
+                continue
+            m = _re.match(r"(\d+)[.)]\s*(.+)", line)
             if m:
                 parsed[int(m.group(1))] = m.group(2).strip()
-        if len(parsed) < len(batch):
-            print(f"hymt2 batch incomplete {len(parsed)}/{len(batch)}",
-                  flush=True)
+            else:
+                plain.append(line)
+        if len(parsed) >= len(batch):
+            return [parsed[j + 1] for j in range(len(batch))]
+        if len(plain) == len(batch):
+            return plain
+        if len(batch) == 1:
+            single = ask("Translate this anime subtitle line into "
+                         "natural, emotional spoken Persian. It comes "
+                         "from speech recognition, so silently fix "
+                         "obvious misheard words from context. Output "
+                         "only the Persian translation, nothing else:"
+                         "\n\n" + batch[0])
+            return [single.splitlines()[0].strip()] if single else None
+        mid = len(batch) // 2
+        left = translate_batch(batch[:mid])
+        right = translate_batch(batch[mid:]) if left else None
+        return left + right if left and right else None
+
+    out = []
+    batch_size = 15
+    for i in range(0, len(texts), batch_size):
+        result = translate_batch(texts[i:i + batch_size])
+        if not result:
+            print("hymt2 batch failed", flush=True)
+            del llm
             return None
-        out.extend(parsed[j + 1] for j in range(len(batch)))
+        out.extend(result)
         print(f"hymt2 translated {len(out)}/{len(texts)}", flush=True)
     del llm
     return out

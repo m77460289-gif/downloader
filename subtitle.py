@@ -177,7 +177,7 @@ TINYASR_PACKS = {
 }
 
 
-def tinyasr_transcribe(audio):
+def tinyasr_transcribe(audio, forced_lang=None):
     """Telegram TinyASR: ~35MB packs, far faster/lighter than Whisper.
 
     Returns (segments, lang) or None.
@@ -199,7 +199,8 @@ def tinyasr_transcribe(audio):
              str(pack_dir / "silero_vad.onnx"), lang,
              str(pack_dir / "tinylid.bin"), str(raw)],
             capture_output=True, text=True, timeout=7200)
-    proc = run_cli("en-fa.tzf", "auto")
+    proc = run_cli(TINYASR_PACKS.get(forced_lang, "en-fa.tzf"),
+                   forced_lang or "auto")
     if proc.returncode != 0:
         print(f"tinyasr failed: {proc.stderr[-300:]}", flush=True)
         return None
@@ -254,6 +255,53 @@ def main() -> int:
         print("no speech found", file=sys.stderr)
         return 2
     segments, lang = tiny
+    # Dialogue buried under music is missed by ASR. When speech ends
+    # long before the video does, isolate vocals (Kim Vocal 2) and
+    # merge in any extra dialogue it reveals.
+    import wave as _wave
+    with _wave.open(str(audio)) as wav:
+        duration = wav.getnframes() / wav.getframerate()
+    if duration < 600 and segments[-1].end < duration * 0.6:
+        try:
+            print("low speech coverage, isolating vocals", flush=True)
+            raw44 = workdir / "subtitle-44k.wav"
+            vocals = workdir / "subtitle-vocals.wav"
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn",
+                 "-ar", "44100", "-ac", "2", str(raw44)],
+                check=True, timeout=900)
+            subprocess.run(
+                [sys.executable, str(BASE / "vocal.py"), str(raw44),
+                 str(vocals)], check=True, timeout=3600)
+            # ASR on the whole vocal track still misses lines under
+            # music; 10-second windows with offsets reveal them.
+            extra_segments = []
+            offset = 0.0
+            while offset < duration:
+                window = workdir / "subtitle-window.wav"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-ss", str(offset),
+                     "-t", "10", "-i", str(vocals), "-ac", "1",
+                     "-ar", "16000", str(window)],
+                    check=True, timeout=300)
+                part = tinyasr_transcribe(window, forced_lang=lang)
+                if part:
+                    for seg in part[0]:
+                        seg.start += offset
+                        seg.end += offset
+                        extra_segments.append(seg)
+                offset += 5
+            if extra_segments:
+                for seg in extra_segments:
+                    if all(abs(seg.start - s.start) > 1.0
+                           for s in segments):
+                        segments.append(seg)
+                segments.sort(key=lambda s: s.start)
+                print(f"merged segments={len(segments)}", flush=True)
+            raw44.unlink(missing_ok=True)
+            vocals.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"vocal isolation failed: {exc}", flush=True)
     texts = [seg.text.strip() for seg in segments]
     if lang != "fa":
         try:

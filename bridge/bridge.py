@@ -51,6 +51,8 @@ def ack(i, token, chat_id, text):
         except Exception: pass
         return
     if chat_id and text and not text.startswith("/start"):
+        try: api(i, token, "sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=10)
+        except Exception: pass
         try: api(i, token, "sendMessage", {"chat_id": chat_id, "text": "رسید کاپیتان ✅ تو صفه، الان جواب می‌دم."}, timeout=15)
         except Exception: pass
 
@@ -135,7 +137,10 @@ def send_outbox(toks):
             if job.get("file"):
                 send_file(job["bot"], by_id[job["bot"]], job["chat_id"], job["file"], job.get("text",""))
             else:
-                params = {"chat_id": job["chat_id"], "text": job["text"]}
+                chunks = [job["text"][k:k+3500] for k in range(0, len(job["text"]), 3500)] or [""]
+                for chunk in chunks[:-1]:
+                    api(job["bot"], by_id[job["bot"]], "sendMessage", {"chat_id": job["chat_id"], "text": chunk}, timeout=20)
+                params = {"chat_id": job["chat_id"], "text": chunks[-1]}
                 if job.get("buttons") and job["bot"] not in (5, 6):
                     params["reply_markup"] = json.dumps({"inline_keyboard": [[{"text": b, "callback_data": b} for b in row] for row in job["buttons"]]})
                 api(job["bot"], by_id[job["bot"]], "sendMessage", params, timeout=20)

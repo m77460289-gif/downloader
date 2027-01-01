@@ -35,9 +35,19 @@ def queue_rec(rec):
     with open(QUEUE / "inbox.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+HELP = "کاپیتان، من اینجام ✈️\n\nهر چی خواستی همینجا بنویس: درس، اخبار، سؤال، یا فقط حرف بزنیم.\nعکس و فایل و ویس هم می‌تونی بفرستی.\n\nدستورها:\nوضعیت — تست زنده بودن پل\nراهنما — همین پیام"
+
 def ack(i, token, chat_id, text):
     if chat_id and text and text.strip() in ("/status", "وضعیت", "زنده‌ای؟", "زنده ای؟"):
         try: api(i, token, "sendMessage", {"chat_id": chat_id, "text": "زنده‌م کاپیتان ✅ این ربات وصله و پل کار می‌کنه."}, timeout=15)
+        except Exception: pass
+        return
+    if chat_id and text and text.strip() in ("/help", "راهنما", "/start"):
+        try:
+            params = {"chat_id": chat_id, "text": HELP}
+            if i not in (5, 6):
+                params["reply_markup"] = json.dumps({"inline_keyboard": [[{"text": "اخبار رو بگو", "callback_data": "اخبار رو بگو"}, {"text": "وضعیت پل", "callback_data": "وضعیت"}], [{"text": "درس بخونیم", "callback_data": "درس بخونیم"}, {"text": "فقط حرف بزنیم", "callback_data": "فقط حرف بزنیم"}]]})
+            api(i, token, "sendMessage", params, timeout=15)
         except Exception: pass
         return
     if chat_id and text and not text.startswith("/start"):

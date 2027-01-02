@@ -164,6 +164,11 @@ def main():
         for th in threads: th.join()
         try: send_outbox(toks)
         except Exception as e: print("send", e, flush=True)
+        try:
+            (STATE / "heartbeat.txt").write_text(str(int(time.time())))
+            src = QUEUE / "inbox.jsonl"
+            if src.exists(): shutil.copy(src, QUEUE / "inbox.backup.jsonl")
+        except Exception: pass
         time.sleep(2)
 
 if __name__ == "__main__":

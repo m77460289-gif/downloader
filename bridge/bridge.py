@@ -3,7 +3,7 @@
 State (offsets) and queue live on disk so VM restarts lose nothing:
 Bale keeps updates server-side until acknowledged by offset, and this
 process resumes from the saved offset after any restart."""
-import json, os, time, urllib.request, urllib.parse, pathlib, sys, threading, mimetypes, uuid
+import json, shutil, os, time, urllib.request, urllib.parse, pathlib, sys, threading, mimetypes, uuid
 
 BASE = pathlib.Path(__file__).resolve().parent
 STATE = BASE / "state"; QUEUE = BASE / "queue"; OUTBOX = BASE / "outbox"
